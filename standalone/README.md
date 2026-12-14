@@ -132,3 +132,68 @@ Inside any Telegram forum topic:
 
 ### Option B: Automatic Topic Creation
 When `"AUTO_CREATE_TOPICS": true`, whenever a new public text channel is created on Discord, DiscordGram automatically creates a matching forum topic in the Telegram supergroup and links them.
+
+---
+
+## 6. Features
+
+### Owner-only control
+Only **you** can manage the bridge. Telegram admin commands require `OWNER_TELEGRAM_ID` (or `ADMIN_*` lists) and the Discord `/panel` requires `OWNER_DISCORD_ID`.
+`OWNER_DISCORD_ID` **must be a string** (`"123..."`) because Discord ids are too large for a JSON number. Anyone else gets "Access Denied". Without an owner configured, management is disabled.
+
+> The bot must be invited to your server with the `applications.commands` scope so the slash commands can be registered (they are registered automatically on start).
+
+### Attachments
+Discord attachments are downloaded in RAM and uploaded natively to Telegram (no Discord CDN urls). Several attachments are sent as one album (photos/videos together, audios together, files together; max 10 per album). The message text becomes the caption. If a file is over ~45 MB or the upload fails, only that file falls back to a link.
+
+### Mentions
+* Discord → Telegram: `<@123>` becomes the user's **name** (`@Name`), `<@&role>` and `<#channel>` become their names. If the user has linked their accounts, the real Telegram `@username` is used so they get notified.
+* Telegram → Discord: `@username` of a linked user becomes a real Discord mention. `@everyone`/`@here`/roles written in Telegram never ping anyone.
+
+### Discord formatting → Telegram
+| Discord | Telegram |
+| :--- | :--- |
+| `# H1` | **bold + underline** |
+| `## H2`, `### H3` | **bold** |
+| `-# subtext` | *italic* |
+| `**b**` `*i*` `_i_` `__u__` `~~s~~` `\|\|spoiler\|\|` | bold, italic, underline, strikethrough, spoiler |
+| `` `code` `` and code blocks | monospace / `<pre>` with language |
+| `> quote` and `>>> quote` | blockquote |
+| `- item` | `• item` |
+| `[text](url)` | link |
+| `<:emoji:id>` / `<t:unix>` | `:emoji:` / UTC date |
+
+If Telegram rejects a message's markup, it is resent as plain text.
+
+### Exclusions
+Excluded channels/topics are not forwarded in either direction and are never auto-created.
+* Telegram (owner): `/exclude` inside a topic · `/exclude <DISCORD_CHANNEL_ID>` · `/include [id]` · `/excluded`
+* Discord (owner): the `/panel` below
+
+### Discord panel (`/panel`)
+An ephemeral (only you see it) interactive view listing every text channel with its state (✅ synced ➔ topic, ⏸ excluded, ➖ not synced). Pick a channel to **create a new topic**, **link it to an existing topic**, **unlink** it (also excludes it, so auto-create does not recreate it), or **exclude/include** it.
+Telegram does not let bots list forum topics, so "existing topics" are the ones the bot has seen (messages, topic creation/rename events, or created by the bot).
+
+### Account linking (any user)
+Lets a person who is on both platforms be mentioned correctly on each side. It can be started from **either** platform; the code generated on one side is redeemed on the other:
+* **From Discord**: `/linkaccount` → one-time code (ephemeral reply, only you see it, valid 10 min) → send `/linkaccount CODE` to the Telegram bot.
+* **From Telegram**: send `/linkaccount` to the bot **in a private chat** (in a group it refuses, since a group would show the code) → run `/linkaccount code:CODE` in Discord.
+
+Redeeming from a Telegram group works but the bot deletes the message right away; a private chat is better. After 5 wrong codes a user is blocked for 15 minutes. `/unlinkaccount` works on both platforms. A short privacy notice is shown when linking: only the Discord id and the Telegram id/@username are stored, locally, to translate mentions.
+
+### Data protection
+* `config.json`, `channels.json` and `settings.json` are forced to permissions `600` (owner only) and written atomically; `settings.json` holds the linked accounts and is git-ignored.
+* Downloads happen **in RAM only, never on disk**, with a size cap (also while streaming), a timeout and no redirects. Discord attachments are only fetched from Discord's own CDN over https. File names are sanitized.
+* Telegram avatars are **not** sent to Discord: the only URL Telegram offers embeds the bot token.
+* Bot tokens are redacted from the logs.
+* Telegram text can never ping `@everyone`, `@here` or roles on Discord.
+* Management is owner-only (Telegram ids/usernames and `OWNER_DISCORD_ID`). Prefer ids over usernames in the `*_USERNAME(S)` options: a username can be changed or reclaimed, an id cannot.
+
+### Updating from GitHub (`/update`)
+The device must run from a **git clone** of the repository (`git clone <repo> && cd discordgram/standalone`), with your `config.json` inside `standalone/`.
+* Telegram (owner): `/update` installs, `/update check` only looks. Discord (owner): `/update` (option `check`).
+* It does `git fetch` + fast-forward only, never discards anything, and refuses if tracked files were edited locally.
+* `config.json`, `channels.json` and `settings.json` are git-ignored, so an update never touches them; they are also copied to `standalone/backups/` first (last 10 kept).
+* The new `server.js` must pass `node --check`, otherwise it is rolled back and nothing restarts.
+* Restart: under **pm2** the process exits and pm2 relaunches it; without pm2 a detached copy is started. The bot then confirms the new version in Telegram.
+* If a new version parses but crashes at runtime, SSH in and run `git reset --hard <previous hash>` (the hash is shown in the update message) and `pm2 restart discordgram`.

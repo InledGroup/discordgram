@@ -6,4 +6,6 @@ dist
 local_config.json
 standalone/config.json
 standalone/channels.json
-
+standalone/settings.json
+standalone/backups/
+standalone/restart-notice.json
