@@ -943,7 +943,8 @@ async function startTelegramPolling() {
   async function poll() {
     try {
       const url = `${TELEGRAM_API}/bot${TELEGRAM_BOT_TOKEN}/getUpdates?offset=${tgOffset}&timeout=30&allowed_updates=["message","edited_message"]`;
-      const res = await fetch(url);
+      // Long poll lasts 30s; the abort guards against a half-dead TCP connection that would hang forever
+      const res = await fetch(url, { signal: AbortSignal.timeout(45000) });
       if (!res.ok) {
         throw new Error(`getUpdates status ${res.status}`);
       }
@@ -1313,60 +1314,105 @@ const OP = {
   IDENTIFY: 2,
   RECONNECT: 7,
   INVALID_SESSION: 9,
+  RESUME: 6,
   HELLO: 10,
   HEARTBEAT_ACK: 11,
 };
 
 let discordWs = null;
 let heartbeatTimer = null;
+let heartbeatAcked = true;
 let lastSeq = null;
+let sessionId = null;
+let resumeUrl = null;
 let reconnectAttempts = 0;
+let reconnectTimer = null;
 
-function connectDiscordGateway() {
-  console.log("🌐 Connecting to Discord Gateway WebSocket...");
+// Close codes after which reconnecting is pointless (bad token, bad intents...)
+const FATAL_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014]);
+
+function stopHeartbeat() {
   if (heartbeatTimer) {
+    clearTimeout(heartbeatTimer); // also clears an interval
     clearInterval(heartbeatTimer);
     heartbeatTimer = null;
   }
+}
 
-  try {
-    discordWs?.close();
-  } catch {}
+function connectDiscordGateway() {
+  clearTimeout(reconnectTimer);
+  reconnectTimer = null;
+  stopHeartbeat();
 
-  const ws = new WebSocket(GATEWAY_URL);
+  // Detach the previous socket first so its late "close" event cannot trigger a second reconnect
+  const previous = discordWs;
+  discordWs = null;
+  try { previous?.close(); } catch {}
+
+  const canResume = !!(sessionId && resumeUrl && lastSeq !== null);
+  console.log(`🌐 Connecting to Discord Gateway WebSocket${canResume ? " (resuming session)" : ""}...`);
+  const ws = new WebSocket(canResume ? `${resumeUrl}/?v=10&encoding=json` : GATEWAY_URL);
   discordWs = ws;
 
   ws.addEventListener("open", () => {
-    console.log("✅ Discord Gateway WebSocket connected!");
+    if (ws === discordWs) console.log("✅ Discord Gateway WebSocket connected!");
   });
 
   ws.addEventListener("message", (event) => {
+    if (ws !== discordWs) return;
     try {
-      const msg = JSON.parse(event.data);
-      handleDiscordGatewayMessage(msg);
+      handleDiscordGatewayMessage(JSON.parse(event.data));
     } catch (err) {
       console.error("Error parsing Gateway message:", err);
     }
   });
 
   ws.addEventListener("close", (event) => {
+    if (ws !== discordWs) return; // an old socket we already replaced
     console.warn(`⚠️ Discord Gateway closed (code ${event.code}). Reconnecting...`);
-    scheduleReconnect();
+    scheduleReconnect(event.code);
   });
 
-  ws.addEventListener("error", (event) => {
-    console.error("Discord Gateway error:", event);
+  ws.addEventListener("error", () => {
+    // A "close" event always follows; it handles the reconnection
+    if (ws === discordWs) console.error("Discord Gateway socket error");
   });
 }
 
-function scheduleReconnect() {
-  if (heartbeatTimer) {
-    clearInterval(heartbeatTimer);
-    heartbeatTimer = null;
+function scheduleReconnect(code) {
+  stopHeartbeat();
+  if (FATAL_CLOSE_CODES.has(code)) {
+    console.error(`❌ Discord Gateway closed with fatal code ${code} (check the token / intents). Not reconnecting.`);
+    return;
   }
+  if (code === 4007 || code === 4009) {
+    sessionId = null;
+    resumeUrl = null;
+    lastSeq = null;
+  }
+  if (reconnectTimer) return;
   const backoff = Math.min(30000, 1000 * 2 ** reconnectAttempts);
   reconnectAttempts += 1;
-  setTimeout(connectDiscordGateway, backoff);
+  reconnectTimer = setTimeout(connectDiscordGateway, backoff);
+}
+
+/** Abandons the current socket (even a half-dead one that never emits "close") and reconnects */
+function dropDiscordConnection(reason, keepSession = true) {
+  console.warn(`⚠️ Discord Gateway: ${reason}. Reconnecting...`);
+  stopHeartbeat();
+  const ws = discordWs;
+  discordWs = null;
+  try { ws?.close(); } catch {}
+  if (!keepSession) {
+    sessionId = null;
+    resumeUrl = null;
+    lastSeq = null;
+  }
+  scheduleReconnect(0);
+}
+
+function sendDiscord(payload) {
+  if (discordWs && discordWs.readyState === WebSocket.OPEN) discordWs.send(JSON.stringify(payload));
 }
 
 function handleDiscordGatewayMessage(msg) {
@@ -1378,52 +1424,72 @@ function handleDiscordGatewayMessage(msg) {
     case OP.HELLO: {
       const interval = msg.d.heartbeat_interval;
       console.log(`💓 Discord Heartbeat interval: ${interval}ms`);
-      reconnectAttempts = 0;
+      heartbeatAcked = true;
 
-      // Start heartbeat
-      heartbeatTimer = setInterval(() => {
-        if (discordWs && discordWs.readyState === WebSocket.OPEN) {
-          discordWs.send(JSON.stringify({ op: OP.HEARTBEAT, d: lastSeq }));
+      // If the previous beat was never acknowledged the connection is dead (typical after the phone lost network)
+      const beat = () => {
+        if (!heartbeatAcked) {
+          dropDiscordConnection("no heartbeat ACK, the connection is dead");
+          return;
         }
-      }, interval);
-
-      // Send Identify
-      const identifyPayload = {
-        op: OP.IDENTIFY,
-        d: {
-          token: DISCORD_BOT_TOKEN,
-          intents: (1 << 0) | (1 << 9) | (1 << 15), // GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT
-          properties: {
-            os: "android",
-            browser: "discordgram-termux",
-            device: "xiaomi",
-          },
-        },
+        heartbeatAcked = false;
+        sendDiscord({ op: OP.HEARTBEAT, d: lastSeq });
       };
-      discordWs.send(JSON.stringify(identifyPayload));
-      break;
-    }
+      stopHeartbeat();
+      heartbeatTimer = setTimeout(() => {
+        beat();
+        heartbeatTimer = setInterval(beat, interval);
+      }, interval * Math.random());
 
-    case OP.HEARTBEAT: {
-      if (discordWs && discordWs.readyState === WebSocket.OPEN) {
-        discordWs.send(JSON.stringify({ op: OP.HEARTBEAT, d: lastSeq }));
+      if (sessionId && lastSeq !== null) {
+        sendDiscord({ op: OP.RESUME, d: { token: DISCORD_BOT_TOKEN, session_id: sessionId, seq: lastSeq } });
+      } else {
+        sendDiscord({
+          op: OP.IDENTIFY,
+          d: {
+            token: DISCORD_BOT_TOKEN,
+            intents: (1 << 0) | (1 << 9) | (1 << 15), // GUILDS | GUILD_MESSAGES | MESSAGE_CONTENT
+            properties: {
+              os: "android",
+              browser: "discordgram-termux",
+              device: "xiaomi",
+            },
+          },
+        });
       }
       break;
     }
 
+    case OP.HEARTBEAT: {
+      sendDiscord({ op: OP.HEARTBEAT, d: lastSeq });
+      break;
+    }
+
+    case OP.HEARTBEAT_ACK: {
+      heartbeatAcked = true;
+      break;
+    }
+
     case OP.RECONNECT: {
-      console.log("Discord requested reconnect.");
-      discordWs?.close();
+      dropDiscordConnection("Discord asked to reconnect");
       break;
     }
 
     case OP.INVALID_SESSION: {
-      console.log("Discord invalid session. Re-identifying...");
-      setTimeout(connectDiscordGateway, 2000);
+      // d === true: the session can still be resumed; otherwise start from scratch
+      dropDiscordConnection("invalid session", msg.d === true);
       break;
     }
 
     case OP.DISPATCH: {
+      if (msg.t === "READY") {
+        sessionId = msg.d.session_id;
+        resumeUrl = msg.d.resume_gateway_url;
+        reconnectAttempts = 0;
+      } else if (msg.t === "RESUMED") {
+        reconnectAttempts = 0;
+        console.log("✅ Discord session resumed, no events were lost.");
+      }
       handleDiscordDispatch(msg.t, msg.d);
       break;
     }
@@ -2023,6 +2089,18 @@ async function handleDiscordInteraction(inter) {
 // Start Everything
 // --------------------------------------------------------------------------
 if (IS_MAIN) {
+  // A request without an explicit timeout could hang forever on a dead network (Android Doze, wifi drops)
+  const rawFetch = globalThis.fetch;
+  globalThis.fetch = (url, opts = {}) =>
+    rawFetch(url, opts.signal ? opts : { ...opts, signal: AbortSignal.timeout(60000) });
+
+  // Keep the bridge alive on unexpected errors instead of dying silently
+  process.on("unhandledRejection", (err) => console.error("Unhandled rejection:", err));
+  process.on("uncaughtException", (err) => console.error("Uncaught exception:", err));
+
+  // Termux: ask Android to keep the CPU awake (harmless no-op anywhere else)
+  execFile("termux-wake-lock", [], () => {});
+
   startTelegramPolling();
   connectDiscordGateway();
 
@@ -2038,5 +2116,5 @@ if (IS_MAIN) {
     process.exit(0);
   });
 } else {
-  module.exports = { runUpdate, createLinkCode, redeemLinkCode, completeLink, sendToTelegram, discordToTelegramHtml, telegramMentionsToDiscord, plainifyDiscordText, attachmentKind, stripHtml, settings };
+  module.exports = { connectDiscordGateway, handleDiscordGatewayMessage, runUpdate, createLinkCode, redeemLinkCode, completeLink, sendToTelegram, discordToTelegramHtml, telegramMentionsToDiscord, plainifyDiscordText, attachmentKind, stripHtml, settings };
 }

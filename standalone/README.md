@@ -197,3 +197,21 @@ The device must run from a **git clone** of the repository (`git clone <repo> &&
 * The new `server.js` must pass `node --check`, otherwise it is rolled back and nothing restarts.
 * Restart: under **pm2** the process exits and pm2 relaunches it; without pm2 a detached copy is started. The bot then confirms the new version in Telegram.
 * If a new version parses but crashes at runtime, SSH in and run `git reset --hard <previous hash>` (the hash is shown in the update message) and `pm2 restart discordgram`.
+
+---
+
+## 7. Surviving reboots and Android's battery killer
+
+Run once on the phone, from the cloned repo (it never touches your data files):
+```bash
+bash standalone/termux/install-termux.sh
+```
+It installs a **Termux:Boot** script (`~/.termux/boot/discordgram.sh`) that, when the phone starts, acquires the wake lock, starts `sshd` and launches the bridge with pm2 — without opening Termux — and a guarded block in `~/.bashrc` for when you open Termux by hand. Boot output goes to `~/discordgram-boot.log`.
+
+Android does not let a script do these, you must do them once:
+1. Install the **Termux:Boot** app (same source as Termux) and open it once.
+2. Settings → Apps → Termux **and** Termux:Boot → Battery: *No restrictions*, Autostart: ON.
+3. Lock Termux in the recent-apps screen.
+4. From a PC, the `adb` commands of section 2 (phantom-process killer on Android 12+).
+
+The bridge itself also protects against silent network loss: it detects dead Discord connections through missing heartbeat ACKs, reconnects and **resumes** the session (no lost messages on short drops), every request has a timeout, and it requests the wake lock on start.
