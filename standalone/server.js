@@ -147,6 +147,18 @@ function isDiscordExcluded(channelId) {
   return settings.excludedDiscord.includes(String(channelId));
 }
 
+// Per-channel direction: "both" (default), "dc2tg" (Discord -> Telegram only, Telegram is read-only)
+// or "tg2dc" (Telegram -> Discord only)
+const DIRECTION_LABELS = {
+  both: "Discord ⇄ Telegram",
+  dc2tg: "Discord ➔ Telegram only (Telegram is read-only)",
+  tg2dc: "Telegram ➔ Discord only",
+};
+
+function getDirection(target) {
+  return DIRECTION_LABELS[target?.direction] ? target.direction : "both";
+}
+
 function isTelegramExcluded(chatId, threadId) {
   return settings.excludedTelegram.includes(tgKey(chatId, threadId));
 }
@@ -1007,6 +1019,9 @@ async function handleTelegramIncomingMessage(msg) {
   if (isDiscordExcluded(discordChannelId) || isTelegramExcluded(chatId, threadId)) {
     return; // Excluded from the bridge
   }
+  if (getDirection(channelMap[discordChannelId]) === "dc2tg") {
+    return; // One-way channel (e.g. announcements): Telegram users cannot write to Discord
+  }
 
   const from = msg.from;
   const username = from
@@ -1081,7 +1096,7 @@ async function handleTelegramIncomingMessage(msg) {
   }
 }
 
-const ADMIN_COMMANDS = new Set(["/status", "/channels", "/list", "/sync", "/link", "/unlink", "/exclude", "/include", "/excluded", "/update"]);
+const ADMIN_COMMANDS = new Set(["/status", "/channels", "/list", "/sync", "/link", "/unlink", "/exclude", "/include", "/excluded", "/update", "/direction", "/readonly"]);
 
 async function handleTelegramCommand(msg, text, chatId, threadId) {
   const [cmd, ...args] = text.split(/\s+/);
@@ -1215,7 +1230,8 @@ async function handleTelegramCommand(msg, text, chatId, threadId) {
     }
     const lines = entries.map(([dcId, target], idx) => {
       const chanName = target.name || dcId;
-      return `${idx + 1}. <b>#${escapeHtml(chanName)}</b> (<code>${dcId}</code>) ➔ Thread <code>${target.threadId || 0}</code>`;
+      const dir = getDirection(target) === "both" ? "" : ` [${getDirection(target) === "dc2tg" ? "DC➔TG only" : "TG➔DC only"}]`;
+      return `${idx + 1}. <b>#${escapeHtml(chanName)}</b> (<code>${dcId}</code>) ➔ Thread <code>${target.threadId || 0}</code>${dir}`;
     });
     await reply(`📋 <b>Linked Channels (${entries.length}):</b>\n\n${lines.join("\n")}`);
     return true;
@@ -1272,6 +1288,30 @@ async function handleTelegramCommand(msg, text, chatId, threadId) {
       setTelegramExcluded(chatId, threadId, on);
       await reply(`${on ? "⏸ This topic is now excluded from the bridge." : "▶️ This topic is included in the bridge again."}`);
     }
+    return true;
+  }
+
+  // /direction [both|dc2tg|tg2dc]  (inside a linked topic)   /readonly = shortcut for dc2tg
+  if (command === "/direction" || command === "/readonly") {
+    const discordId = findDiscordChannelForTelegram(chatId, threadId);
+    if (!discordId) {
+      await reply("⚠️ This topic is not linked to any Discord channel.");
+      return true;
+    }
+    const wanted = command === "/readonly" ? "dc2tg" : (args[0] || "").toLowerCase();
+    if (!DIRECTION_LABELS[wanted]) {
+      await reply(
+        `ℹ️ Current: <b>${escapeHtml(DIRECTION_LABELS[getDirection(channelMap[discordId])])}</b>\n` +
+        `<b>Usage:</b> <code>/direction both</code> · <code>/direction dc2tg</code> (Discord ➔ Telegram only) · <code>/direction tg2dc</code> (Telegram ➔ Discord only)\n` +
+        `Shortcut: <code>/readonly</code> = dc2tg`
+      );
+      return true;
+    }
+    if (wanted === "both") delete channelMap[discordId].direction;
+    else channelMap[discordId].direction = wanted;
+    saveChannels();
+    console.log(`[Config] Direction of ${discordId} set to ${wanted}`);
+    await reply(`✅ ${escapeHtml(DIRECTION_LABELS[wanted])}`);
     return true;
   }
 
@@ -1558,6 +1598,7 @@ async function handleDiscordDispatch(eventType, data) {
 
     if (!target) return;
     if (isTelegramExcluded(target.chatId, target.threadId)) return;
+    if (getDirection(target) === "tg2dc") return;
 
     const authorName = data.author?.global_name || data.author?.username || "DiscordUser";
     const replyQuote = formatDiscordReplyQuote(data.referenced_message);
@@ -1805,7 +1846,11 @@ function channelStatus(channelId) {
   const target = channelMap[channelId];
   const excluded = isDiscordExcluded(channelId) || (target && isTelegramExcluded(target.chatId, target.threadId));
   if (excluded) return { icon: "⏸", text: target ? `excluded (${topicName(target.chatId, target.threadId)})` : "excluded" };
-  if (target) return { icon: "✅", text: `➔ ${topicName(target.chatId, target.threadId)}` };
+  if (target) {
+    const dir = getDirection(target);
+    const arrow = dir === "dc2tg" ? "➔ (one-way)" : dir === "tg2dc" ? "⬅ (one-way)" : "➔";
+    return { icon: "✅", text: `${arrow} ${topicName(target.chatId, target.threadId)}` };
+  }
   return { icon: "➖", text: "not synced" };
 }
 
@@ -1891,6 +1936,25 @@ async function renderChannelDetail(guildId, channelId, page, notice) {
     { type: 2, style: 2, label: "⬅ Back", custom_id: `p:page:${page}` },
   ];
   const components = [{ type: 1, components: buttons }];
+
+  if (target) {
+    const current = getDirection(target);
+    components.push({
+      type: 1,
+      components: [
+        {
+          type: 3,
+          custom_id: `p:dir:${channelId}:${page}`,
+          placeholder: "Direction",
+          options: [
+            { label: "Both ways", value: "both", description: "Discord ⇄ Telegram", default: current === "both" },
+            { label: "Discord ➔ Telegram only", value: "dc2tg", description: "Telegram is read-only (announcements)", default: current === "dc2tg" },
+            { label: "Telegram ➔ Discord only", value: "tg2dc", description: "Discord messages are not forwarded", default: current === "tg2dc" },
+          ],
+        },
+      ],
+    });
+  }
 
   // Known topics (the Bot API cannot list topics, so these are the ones the bot has seen) that are still free
   const taken = new Set(Object.values(channelMap).map((t) => tgKey(t.chatId, t.threadId)));
@@ -2067,6 +2131,17 @@ async function handleDiscordInteraction(inter) {
         setDiscordExcluded(channelId, true);
         notice = "Unlinked and excluded (the Telegram topic was kept).";
         console.log(`[Panel] Channel ${channelId} unlinked`);
+      } else if (action === "dir") {
+        const wanted = inter.data.values[0];
+        if (!channelMap[channelId] || !DIRECTION_LABELS[wanted]) {
+          notice = "Link the channel to a topic first.";
+        } else {
+          if (wanted === "both") delete channelMap[channelId].direction;
+          else channelMap[channelId].direction = wanted;
+          saveChannels();
+          notice = DIRECTION_LABELS[wanted];
+          console.log(`[Panel] Direction of ${channelId} set to ${wanted}`);
+        }
       } else if (action === "exc") {
         setDiscordExcluded(channelId, true);
         notice = "Channel excluded: nothing is forwarded in either direction.";
@@ -2116,5 +2191,5 @@ if (IS_MAIN) {
     process.exit(0);
   });
 } else {
-  module.exports = { connectDiscordGateway, handleDiscordGatewayMessage, runUpdate, createLinkCode, redeemLinkCode, completeLink, sendToTelegram, discordToTelegramHtml, telegramMentionsToDiscord, plainifyDiscordText, attachmentKind, stripHtml, settings };
+  module.exports = { channelMap, handleTelegramIncomingMessage, handleDiscordDispatch, connectDiscordGateway, handleDiscordGatewayMessage, runUpdate, createLinkCode, redeemLinkCode, completeLink, sendToTelegram, discordToTelegramHtml, telegramMentionsToDiscord, plainifyDiscordText, attachmentKind, stripHtml, settings };
 }

@@ -170,6 +170,11 @@ Excluded channels/topics are not forwarded in either direction and are never aut
 * Telegram (owner): `/exclude` inside a topic · `/exclude <DISCORD_CHANNEL_ID>` · `/include [id]` · `/excluded`
 * Discord (owner): the `/panel` below
 
+### One-way channels (e.g. announcements)
+Each linked channel has a direction: **both** (default), **dc2tg** (Discord ➔ Telegram only: anything written in the Telegram topic is ignored, so nobody can post into a Discord announcements channel) or **tg2dc**.
+* Telegram (owner): `/readonly` inside the topic (= dc2tg), or `/direction both|dc2tg|tg2dc`; `/channels` marks one-way channels.
+* Discord (owner): `/panel` → pick the channel → "Direction" menu.
+
 ### Discord panel (`/panel`)
 An ephemeral (only you see it) interactive view listing every text channel with its state (✅ synced ➔ topic, ⏸ excluded, ➖ not synced). Pick a channel to **create a new topic**, **link it to an existing topic**, **unlink** it (also excludes it, so auto-create does not recreate it), or **exclude/include** it.
 Telegram does not let bots list forum topics, so "existing topics" are the ones the bot has seen (messages, topic creation/rename events, or created by the bot).
